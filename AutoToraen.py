@@ -335,30 +335,69 @@ class BotSession:
 
     def interwiki(self):
         '''Convert external links to interwiki links.'''
-        # Links to an api.php or index.php using parameters are ignored.
-        leading = '(\[https{0,1}://'
-        trailing = '/)(?!api\.php)(?!index\.php\?.*?&.*?=).*?( .*?\])'
-        regex = {
-            'gww:':re.compile(leading + 'wiki\.guildwars\.com/wiki' + trailing),
-            'gw:':re.compile(leading + 'guildwiki\.fandom\.com' + trailing),
-            '':re.compile(leading + 'gwpvx\.fandom\.com' + trailing),
-            'scw:':re.compile(leading + 'wiki\.fbgmguild\.com' + trailing)
+        prefixes = {
+            'wiki.guildwars.com': 'gww:',
+            'guildwiki.fandom.com': 'gw:',
+            'gwpvx.fandom.com': '',
+            'wiki.fbgmguild.com': 'scw:',
         }
+        # Skip literal text, markup and existing wikilinks before matching URLs.
+        links = re.compile(
+            r'<!--.*?-->|<(?P<tag>nowiki|pre|code|syntaxhighlight)\b[^>]*>.*?</(?P=tag)>'
+            r'|<[^>]*>|\[\[.*?\]\]|\{\{|\}\}'
+            r'|(?P<link>\[https?://[^\[\]\r\n]+\]|(?<![^\s(*#:>"\'])https?://[^\s<>"\[\]{}|]+)',
+            re.DOTALL | re.IGNORECASE
+        )
+
+        def convert(match):
+            # Template arguments may require raw URLs, even after a nested template.
+            nonlocal template_depth
+            if match[0] == '{{':
+                template_depth += 1
+            elif match[0] == '}}' and template_depth:
+                template_depth -= 1
+            link = match['link']
+            if not link or template_depth:
+                return match[0]
+
+            label = suffix = ''
+            if link.startswith('['):
+                parts = link[1:-1].split(None, 1)
+                if len(parts) != 2:  # Keep numbered external links.
+                    return link
+                url, label = parts
+            else:
+                # Leave emphasis and punctuation outside, but keep parentheses in titles.
+                url = link.partition("''")[0].rstrip('.,;:!?')
+                if url.endswith(')') and url.count(')') > url.count('('):
+                    url = url[:-1]
+                suffix = link[len(url):]
+
+            host, _, page = url.split('://', 1)[1].partition('/')
+            host = host.lower()
+            if host not in prefixes:
+                return link
+            if page.startswith('wiki/') and host != 'wiki.fbgmguild.com':
+                page = page[5:]
+            elif host == 'wiki.guildwars.com':
+                return link
+            if not page or '?' in page or page.startswith('api.php'):
+                return link
+
+            prefix = prefixes[host]
+            # Link to local files and categories without embedding or categorizing.
+            if not prefix and re.match(r'(file|image|category)(:|%3a)', page, re.IGNORECASE):
+                prefix = ':'
+            return '[[' + prefix + page + ('|' + label if label else '') + ']]' + suffix
+
         while True:
             pagelist = self.makepagelist()
             if pagelist == None:
                 break
             for page in pagelist:
                 pagetext = self.readpage(page)
-                newtext = pagetext
-                for a, b in regex.items(): #'a' is the prefix to use for the interwiki link (or blank for internal link), 'b' is the regex that finds the associated external links
-                    search = True
-                    while search:
-                        search = re.search(b, newtext)
-                        if search:
-                            groupA = "[[" + a
-                            groupB = (search[2]).replace(" ", "|", 1).replace("]", "]]", 1)
-                            newtext = newtext.replace(search[1], groupA, 1).replace(search[2], groupB, 1)
+                template_depth = 0
+                newtext = links.sub(convert, pagetext)
                 if pagetext != newtext:
                     success = self.editpage(page, newtext, "Converting external links to interwiki links.")
                     if success:
